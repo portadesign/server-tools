@@ -1,0 +1,26 @@
+#!/bin/bash
+
+START_DELAY_SECONDS=60
+LOG_FILE="/var/log/supervisor_healer.log"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+FATAL_COUNT="$(supervisorctl status | grep -c "FATAL")"
+
+if [ "$FATAL_COUNT" -eq 0 ]; then
+  exit 0
+fi
+
+log "Detected $FATAL_COUNT processes in FATAL state, attempting to start after $START_DELAY_SECONDS seconds"
+sleep "$START_DELAY_SECONDS"
+
+START_OUTPUT="$(supervisorctl start all 2>&1)"
+START_STATUS=$?
+
+if [ $START_STATUS -eq 0 ]; then
+    log "Successfully started processes: $START_OUTPUT"
+else
+    log "Cannot start processes: $START_OUTPUT"
+fi

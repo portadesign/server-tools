@@ -1,0 +1,115 @@
+#!/bin/bash
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+LOG_FILE="/var/log/services_healer.log"
+LOCK_FILE="/var/run/services_healer.pid"
+CURL_TIMEOUT=10
+USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0 Safari/537.36"
+
+# ==============================================================================
+# ARGUMENT PARSING
+# ==============================================================================
+if [ -z "$1" ]; then
+    echo "Usage: $0 <server_ip>"
+    echo "Example: $0 92.119.66.69"
+    exit 1
+fi
+
+SERVER_IP="$1"
+
+# ==============================================================================
+# HELPER FUNCTIONS
+# ==============================================================================
+
+log_message() {
+    local level="$1"
+    local message="$2"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [$level] - $message" >> "$LOG_FILE"
+}
+
+# Detection of active PHP-FPM version
+PHP_SERVICE=$(systemctl list-units --type=service --state=running | grep -oE "php[0-9.]+-fpm" | head -n 1)
+[ -z "$PHP_SERVICE" ] && PHP_SERVICE=$(ls /lib/systemd/system/php*-fpm.service 2>/dev/null | xargs -n1 basename | sed 's/\.service//' | head -n 1)
+
+# --- GRADUATED REPAIR FUNCTION ---
+repair_stack() {
+    local source_error="$1"
+    log_message "RECOVERY" "Starting repair due to: $source_error"
+
+    # STEP 1: Restart web components (Apache + PHP)
+    log_message "INFO" "Phase 1: Restarting Apache and $PHP_SERVICE..."
+    [ -n "$PHP_SERVICE" ] && systemctl restart "$PHP_SERVICE"
+    systemctl restart apache2
+    sleep 3
+
+    # STEP 2: Check MySQL (if web restart didn't help or MySQL reports an issue)
+    log_message "INFO" "Phase 2: Checking MySQL integrity..."
+    if ! mysqladmin ping > /dev/null 2>&1; then
+        log_message "CRITICAL" "MySQL is not responding (deadlock/crash). Restarting database..."
+        systemctl restart mysql
+        # After DB restart, restart web again to restore connections
+        [ -n "$PHP_SERVICE" ] && systemctl restart "$PHP_SERVICE"
+        systemctl restart apache2
+    else
+        log_message "INFO" "MySQL is OK (ping OK)."
+    fi
+}
+
+# ==============================================================================
+# MAIN CHECK LOGIC
+# ==============================================================================
+
+# Parallel run check
+if [ -e "$LOCK_FILE" ] && kill -0 $(cat "$LOCK_FILE") 2>/dev/null; then
+    exit 1
+fi
+echo $$ > "$LOCK_FILE"
+
+# Getting the domains from Apache (without ports)
+DOMAINS=$(apache2ctl -S 2>/dev/null | grep 'namevhost' | awk '{print $4}' | sort -u | grep -v "localhost")
+for DOMAIN in $DOMAINS; do
+
+    # --- Exceptions ---
+    if [[ "$DOMAIN" == *"adminer.vm3.portadesign.cz"* ]]; then
+        continue
+    fi
+
+    # 1. DNS check - does the domain name point to the server?
+    RESOLVED_IP=$(getent hosts "$DOMAIN" | awk '{print $1}' | head -n 1)
+    if [[ "$RESOLVED_IP" != "$SERVER_IP" ]]; then
+        continue
+    fi
+
+    # 2. Protocol detection (443)
+    PROTO="http"
+    if nc -z -w 2 "$DOMAIN" 443 2>/dev/null; then
+        PROTO="https"
+    fi
+
+    # 3. Health Check via CURL
+    # -L (follow redirect), -k (ignore SSL errors), -A (User-Agent)
+    RESPONSE=$(curl -o /dev/null -s -L -k -A "$USER_AGENT" -w "%{http_code} %{url_effective}" --connect-timeout "$CURL_TIMEOUT" "$PROTO://$DOMAIN")
+
+    STATUS=$(echo "$RESPONSE" | awk '{print $1}')
+    FINAL_URL=$(echo "$RESPONSE" | awk '{print $2}')
+
+    # 4. Status evaluation
+    case $STATUS in
+        200|301|302|401|403|404)
+            # These codes mean the server is alive
+            # log_message "OK" "$DOMAIN ($STATUS)" # Uncomment for detailed logging of each website
+            ;;
+        *)
+            # Error (Status 000, 500, 502, 503, 504 etc.)
+            log_message "ERROR" "Domain $DOMAIN failed (Status: $STATUS, Target: $FINAL_URL). Starting repair."
+            repair_stack "Domain $DOMAIN ($STATUS)"
+            break # After repair, exit the loop, next check will be done by cron in the next run
+            ;;
+    esac
+done
+
+log_message "INFO" "Check done!"
+rm -f "$LOCK_FILE"
+exit 0
